@@ -3823,7 +3823,7 @@
         },{once:true});
         mmPresetWithoutBlur(focus,()=>{dialog.show();mmToolDialogBind(dialog);{const coarse=!!hostWindow.matchMedia?.('(pointer: coarse)')?.matches;if(!coarse&&!(hostWindow.innerWidth<=600))q('search').focus({preventScroll:true});}});
         try{
-            const [host,tools]=await Promise.all([mmPresetNative(),import('./vendor/selected-tools.js?v=14.7')]);
+            const [host,tools]=await Promise.all([mmPresetNative(),import('./vendor/selected-tools.js?v=15.1')]);
             if(!alive())return;
             native=host;readGroups=tools.getPresetPromptGroupState;
             styleBridge=tools.presetStyleBridge||hostWindow.__awmPresetStyleBridge||null;
@@ -4126,7 +4126,7 @@
                 restore.onclick=async()=>{
                     if(busy)return;setBusy(true);status('正在读取备份…');
                     try{
-                        if(typeof hostWindow.__awmBackupRestore!=='function')await import('./vendor/selected-tools.js?v=14.7');
+                        if(typeof hostWindow.__awmBackupRestore!=='function')await import('./vendor/selected-tools.js?v=15.1');
                         if(typeof hostWindow.__awmBackupRestore!=='function')throw Error('备份恢复尚未加载，请重试');
                         const result=await hostWindow.__awmBackupRestore({name:item.name,parentDialog:dialog,readText:async()=>await(await mmBackupFetch('/api/backups/chat/download',{name:item.name})).text()});
                         if(result)status('已恢复为聊天文件：'+(result.name||result.fileName||'新聊天')+'。原备份保留。');else status('已取消恢复');
@@ -4828,7 +4828,7 @@
     }
     function mmExportDiagnostics() {
         mmLog('ui', 'settings', 'export-log');
-        const blob = new Blob([JSON.stringify({ version: '14.7', events: mmDiagnostics, frontend: mmInlineEnvironment() }, null, 2)], { type: 'application/json' });
+        const blob = new Blob([JSON.stringify({ version: '15.1', events: mmDiagnostics, frontend: mmInlineEnvironment() }, null, 2)], { type: 'application/json' });
         const link = root.createElement('a'); link.href = URL.createObjectURL(blob);
         link.download = mmNextLogName(); link.click(); setTimeout(() => URL.revokeObjectURL(link.href), 30000);
     }
@@ -7231,7 +7231,7 @@
     }
     async function mmToggleMaskFromLauncher(){
         try{
-            if(typeof hostWindow.__awmMaskToggle!=='function')await import('./vendor/selected-tools.js?v=14.7');
+            if(typeof hostWindow.__awmMaskToggle!=='function')await import('./vendor/selected-tools.js?v=15.1');
             if(typeof hostWindow.__awmMaskToggle!=='function')throw Error('打码功能尚未加载，请重新打开鱼板面');
             await hostWindow.__awmMaskToggle();
         }catch(error){toast(error.message||'打码启动失败','error');}
@@ -7679,6 +7679,16 @@
             while(r<Math.min(ca.length,sa.length)&&ca[r]===sa[r])r++;
             score=(l>=2?l:0)+(r>=2?r:0);
         }
+        const stripEdge=text=>mmNormalizeCompareText(String(text||'').replace(/<[^>]*>/g,''));
+        const bEmpty=!stripEdge(b),aEmpty=!stripEdge(a);
+        // 两侧都没有上下文时，不能仅凭靠近楼层首尾判定重复选文。
+        if(bEmpty&&aEmpty)return 0;
+        const sBeforeEmpty=!stripEdge(source.slice(Math.max(0,start-200),start).replace(/\u0000/g,''));
+        const sAfterEmpty=!stripEdge(source.slice(end,Math.min(source.length,end+200)).replace(/\u0000/g,''));
+        if(bEmpty&&sBeforeEmpty)score+=20;
+        else if(bEmpty!==sBeforeEmpty)score-=5;
+        if(aEmpty&&sAfterEmpty)score+=20;
+        else if(aEmpty!==sAfterEmpty)score-=5;
         return score;
     }
     function mmLocateSelection(source, selected, before='', after='', opts=null) {
@@ -7699,8 +7709,20 @@
         if(!hits.length)return null;
         const visibleHits=hits.filter(h=>!h.inHidden);
         const pool=visibleHits.length?visibleHits:hits;
+        // 美化规则可能复制或折叠同一词。出现次数不符时继续尝试规范化正文，不能猜位置。
+        if(opts?.occurrence?.total>0&&opts.occurrence.total!==pool.length){
+            if(opts.diag){opts.diag.ambiguous=true;opts.diag.candidateCount=pool.length;}
+            return null;
+        }
+        const ordered=[...pool].sort((a,b)=>a.start-b.start);
         pool.sort((a,b)=>b.score-a.score);
         if(pool.length>1&&pool[0].score===pool[1].score){
+            const occ=opts?.occurrence;
+            if(occ&&Number.isInteger(occ.index)&&Number.isInteger(occ.total)&&occ.total===ordered.length&&occ.index>=0&&occ.index<ordered.length){
+                const exactHit=ordered[occ.index];
+                if(opts?.diag){opts.diag.disambiguatedBy='occurrence';opts.diag.candidateCount=ordered.length;}
+                return {start:exactHit.start,end:exactHit.end,score:exactHit.score};
+            }
             if(opts?.diag){opts.diag.ambiguous=true;opts.diag.candidateCount=Math.max(opts.diag.candidateCount||0,pool.length);}
             return null;
         }
@@ -7767,7 +7789,7 @@
         let i=0,lineStart=true;
         while(i<source.length){
             if(lineStart){
-                const prefixMatch=/^[ \t]{0,3}(?:>+[ \t]*|#{1,6}[ \t]+)/.exec(source.slice(i));
+                const prefixMatch=/^[ \t]{0,3}(?:>+[ \t]*|#{1,6}[ \t]+|(?:[-*+]|\d+\.)[ \t]+)/.exec(source.slice(i));
                 if(prefixMatch){i+=prefixMatch[0].length;lineStart=false;continue;}
             }
             const ch=source[i];
@@ -7830,9 +7852,10 @@
         }
         return {norm,starts,ends,mdPairs};
     }
-    function mmExpandMdPairs(start,end,pairs){
+    function mmExpandMdPairs(start,end,pairs,forDelete=false){
         let s=start,e=end;
         for(const p of pairs){
+            if(forDelete&&s===p.start+p.n&&e===p.end-p.n){s=p.start;e=p.end;continue;}
             if(s===p.start+p.n&&e>p.end-p.n)s=p.start;
             if(e===p.end-p.n&&s<p.start+p.n)e=p.end;
         }
@@ -7859,24 +7882,32 @@
         }
         return {start,end};
     }
-    function mmMapInlineSelection(source,selected,before='',after='',diagnostics=null){
+    function mmMapInlineSelection(source,selected,before='',after='',diagnostics=null,options=null){
         const diag=diagnostics||{};
+        const forDelete=Boolean(options?.forDelete);
+        const occurrence=options?.occurrence||null;
         diag.sourceLength=String(source||'').length;
         diag.hasEnvelopeTags=/<(?:content|thinking|think|thought|cot|reasoning)\b/i.test(String(source||''));
         diag.candidateCount=0;
         const compact=t=>String(t||'').replace(/[\s\u200b\u200c\u200d\ufeff]/g,'');
         const wanted=compact(selected);
         if(!wanted){diag.reason='empty';return null;}
-        const exact=mmLocateSelection(source,selected,before,after,{diag});
-        if(exact){diag.reason='matched';diag.path='exact';return {...exact,...mmExpandRubySelection(source,exact.start,exact.end),path:'exact'};}
+        const exact=mmLocateSelection(source,selected,before,after,{diag,occurrence});
+        if(exact){
+            const mdPairs=forDelete?mmCollectMarkdownPairs(source).pairs:[];
+            const mdExpanded=forDelete?mmExpandMdPairs(exact.start,exact.end,mdPairs,true):exact;
+            const expanded=mmExpandRubySelection(source,mdExpanded.start,mdExpanded.end);
+            diag.reason='matched';diag.path='exact';
+            return {...exact,...expanded,path:'exact'};
+        }
         let rejectedUnsafe=false;
         for(const markdown of [false,true]){
             const {skip,pairs}=markdown?mmCollectMarkdownPairs(source):{skip:new Set(),pairs:[]};
             let text='';const positions=[];
             for(let i=0;i<source.length;i++)if(!skip.has(i)&&!/[\s\u200b\u200c\u200d\ufeff]/.test(source[i])){text+=source[i];positions.push(i);}
-            const found=mmLocateSelection(text,wanted,compact(before),compact(after),{normalizedStream:true,diag});
+            const found=mmLocateSelection(text,wanted,compact(before),compact(after),{normalizedStream:true,diag,occurrence});
             if(!found)continue;
-            const mdExpanded=mmExpandMdPairs(positions[found.start],positions[found.end-1]+1,pairs);
+            const mdExpanded=mmExpandMdPairs(positions[found.start],positions[found.end-1]+1,pairs,forDelete);
             const expanded=mmExpandRubySelection(source,mdExpanded.start,mdExpanded.end);
             const raw=source.slice(expanded.start,expanded.end);
             if(!mmCheckBalancedInlineMarkup(source,expanded.start,expanded.end,pairs)||/[<>`\[\]]/.test(raw)){
@@ -7896,12 +7927,12 @@
                 wantedNorm,
                 mmNormalizeCompareText(before,stripQuotes),
                 mmNormalizeCompareText(after,stripQuotes),
-                {normalizedStream:true,diag},
+                {normalizedStream:true,diag,occurrence},
             );
             if(!found)continue;
             if((found.start>0&&stream.starts[found.start]===stream.starts[found.start-1])||(found.end<stream.ends.length&&stream.ends[found.end-1]===stream.ends[found.end]))continue;
             let start=stream.starts[found.start],end=stream.ends[found.end-1];
-            ({start,end}=mmExpandMdPairs(start,end,stream.mdPairs));
+            ({start,end}=mmExpandMdPairs(start,end,stream.mdPairs,forDelete));
             if(stripQuotes){
                 const prev=start>0?source[start-1]:'',next=end<source.length?source[end]:'';
                 if((prev==='"'&&next==='"')||(prev==='“'&&next==='”')||(prev==="'"&&next==="'")||(prev==='‘'&&next==='’')){
@@ -7932,7 +7963,7 @@
     }
     function mmInitInlineEditing() {
         hostWindow.__awmInlineCleanup?.();
-        let selection=null,active=null,timer=0,writing=false,undo=null,pinned=null,pressed=false,lastActivation=0,activeObserver=null,failedDraft=null,mouseSelecting=false;
+        let selection=null,active=null,timer=0,writing=false,undo=null,pinned=null,cancelledPin=null,pressed=false,gestureConsumed=false,lastActivation=0,activeObserver=null,failedDraft=null,mouseSelecting=false;
         const bar=root.createElement('div');bar.id='awmInlineSelection';bar.dataset.selectionProviderName='鲜虾鱼板面';bar.hidden=true;
         const setBarHidden=next=>{const hidden=Boolean(next);if(bar.hidden!==hidden)bar.hidden=hidden;};
         bar.dataset.selectionToolbar='dock';bar.dataset.selectionEnabled=String(Boolean(mmFeatures().inlineEdit));
@@ -7942,7 +7973,45 @@
         bar.append(edit,quickDel);root.body.append(bar);
         const ctx=()=>hostWindow.SillyTavern?.getContext?.()||{};
         const key=()=>{const c=ctx();return [c.characterId,c.groupId,c.chatId,typeof c.getCurrentChatId==='function'?c.getCurrentChatId():''].join('|');};
-        const rawRead=id=>mmApi('getChatMessages')(id)[0];
+        const debug=(stage,code)=>{if(hostWindow.__awmSelectionDebug===true)console.debug('[awm-selection]',stage,code);};
+        function helper(name){try{return mmApi(name);}catch{return null;}}
+        function rawRead(id){
+            const m=ctx().chat?.[id];
+            if(m?.is_system)return null;
+            try{
+                const raw=helper('getChatMessages')?.(id)?.[0];
+                if(typeof raw?.message==='string'&&['assistant','user'].includes(raw.role))return raw;
+            }catch{debug('read','helper-error');}
+            if(typeof m?.mes!=='string')return null;
+            debug('read','native');
+            return {message:m.mes,role:m.is_user?'user':'assistant'};
+        }
+        async function saveInline(list,options){
+            const save=helper('setChatMessages');
+            debug('save',save?'helper':'native');
+            if(save)return save(list,options);
+            const c=ctx(),owner=key();
+            if(typeof c.saveChat!=='function')throw Error('酒馆保存接口未就绪，请稍后重试');
+            const changes=list.map(({message_id:id,message:next})=>{
+                const m=c.chat?.[id],i=m?.swipe_id??0,swipes=m?.swipes;
+                if(!m||m.is_system||typeof m.mes!=='string'||rawRead(id)?.message!==m.mes||
+                   (swipes?.length&&(!Array.isArray(swipes)||!Number.isInteger(i)||swipes[i]!==m.mes)))
+                    throw Error('正文或当前分支不一致，请重新划选');
+                return {id,m,i,swipes:swipes?.length?swipes:null,prev:m.mes,next};
+            });
+            for(const {m,i,swipes,next} of changes){m.mes=next;if(swipes)swipes[i]=next;}
+            try{
+                if(await c.saveChat()===false)throw Error();
+            }catch{
+                for(const {m,i,swipes,next,prev} of changes){
+                    if(m.mes===next&&(m.swipe_id??0)===i)m.mes=prev;
+                    if(swipes?.[i]===next)swipes[i]=prev;
+                }
+                throw Error('酒馆保存失败，请重新划选后重试');
+            }
+            if(key()!==owner||ctx().chat!==c.chat||changes.some(({id,m,i})=>c.chat[id]!==m||(m.swipe_id??0)!==i))
+                throw Error('保存期间聊天或分支已切换，请核对原楼层');
+        }
         const drafts=new Map(),refreshPending=new Set();
         const editedRegions=new WeakMap();let regionSequence=0;
         function trackRegions(patch){const regions=new Set();for(const n of patch.originals){if(n.nodeType!==1)continue;let ids=editedRegions.get(n);if(!ids){ids=new Set([++regionSequence]);editedRegions.set(n,ids);}for(const id of ids)regions.add(id);}patch.regions=regions;for(const n of patch.nodes)editedRegions.set(n,regions);}
@@ -7969,9 +8038,9 @@
         const syncTray=()=>{const count=new Set([...drafts.values()].flatMap(d=>d.patches.flatMap(p=>[...(p.regions||[])]))).size;const nextDisplay=count||refreshPending.size?'flex':'none';if(tray.style.display!==nextDisplay)tray.style.display=nextDisplay;const countEl=tray.querySelector('[data-count]'),countText=count?count+' 处待保存':'显示待刷新';if(countEl&&countEl.textContent!==countText)countEl.textContent=countText;const commitEl=tray.querySelector('[data-commit]'),discardEl=tray.querySelector('[data-discard]'),refreshEl=tray.querySelector('[data-refresh]');if(commitEl&&commitEl.hidden!==!count)commitEl.hidden=!count;if(discardEl&&discardEl.hidden!==!count)discardEl.hidden=!count;const hideRefresh=!!count||!refreshPending.size;if(refreshEl&&refreshEl.hidden!==hideRefresh)refreshEl.hidden=hideRefresh;};
         hostWindow.__awmInlineHasPending=()=>!!(drafts.size||active||writing);
         const ensureCurrent=d=>{if(d.key!==key()||d.chat!==ctx().chat||d.ref!==ctx().chat?.[d.id]||(d.ref?.swipe_id??0)!==d.swipe)throw Error('请回到暂存修改所属的聊天和消息版本');if(rawRead(d.id)?.message!==d.base)throw Error('原消息已变化，未覆盖；暂存稿仍保留');};
-        tray.querySelector('[data-commit]').onclick=async()=>{if(active||writing)return toast('请先完成当前段落编辑','warning');try{const list=[...drafts.values()];list.forEach(ensureCurrent);writing=true;await mmApi('setChatMessages')(list.map(d=>({message_id:d.id,message:d.next})),{refresh:'none'});if(list.some(d=>rawRead(d.id)?.message!==d.next))throw Error('保存回读不一致');clearPendingColors();drafts.clear();for(const d of list)refreshPending.add(d.id);syncTray();await refreshCurrent();trace('inlineBatch','saved',null,'',{messages:list.length});}catch(e){toast(e.message,'error');trace('inlineBatch','failed',null,e);}finally{writing=false;}};
+        tray.querySelector('[data-commit]').onclick=async()=>{if(active||writing)return toast('请先完成当前段落编辑','warning');try{const list=[...drafts.values()];list.forEach(ensureCurrent);writing=true;await saveInline(list.map(d=>({message_id:d.id,message:d.next})),{refresh:'none'});if(list.some(d=>rawRead(d.id)?.message!==d.next))throw Error('保存回读不一致');clearPendingColors();drafts.clear();for(const d of list)refreshPending.add(d.id);syncTray();await refreshCurrent();trace('inlineBatch','saved',null,'',{messages:list.length});}catch(e){toast(e.message,'error');trace('inlineBatch','failed',null,e);}finally{writing=false;}};
         tray.querySelector('[data-discard]').onclick=()=>{if(active||writing)return;try{const list=[...drafts.values()];list.forEach(ensureCurrent);for(const d of list)for(const patch of [...d.patches].reverse())restorePatch(patch);clearPendingColors();drafts.clear();undo=null;root.getElementById('awmInlineUndo')?.remove();syncTray();}catch(e){toast(e.message,'warning');}};
-        async function refreshCurrent(){const ids=[...refreshPending];for(const id of ids){await mmApi('refreshOneMessage')(id);refreshPending.delete(id);}syncTray();}
+        async function refreshCurrent(){const ids=[...refreshPending];for(const id of ids){await refreshInline(id);refreshPending.delete(id);}syncTray();}
         tray.querySelector('[data-refresh]').onclick=async()=>{if(active||writing||drafts.size)return;writing=true;try{await refreshCurrent();}catch(e){toast('刷新未完成：'+e.message,'warning');}finally{writing=false;}};
         function restorePatch(patch){if(!patch.nodes.length||patch.nodes.some(n=>!n.isConnected))throw Error('显示已变化，无法局部撤销');const first=patch.nodes[0];for(const n of patch.originals)first.before(n);patch.nodes.forEach(n=>n.remove());}
         const BENIGN_PROSE_WRAPPERS=new Set(['CONTENT','DIV','SECTION','ARTICLE','BLOCKQUOTE','MAIN','OUTPUT','STORY','SPAN']);
@@ -8012,13 +8081,24 @@
         async function refreshDeferredPatch(s,patch){
             if(!patch.deferred)return;
             refreshPending.add(s.id);
-            try{await mmApi('refreshOneMessage')(s.id);patch.refreshed=true;refreshPending.delete(s.id);trace('inlineRender','refreshed',s);}
+            try{await refreshInline(s.id);patch.refreshed=true;refreshPending.delete(s.id);trace('inlineRender','refreshed',s);}
             catch(_){trace('inlineRender','refresh-failed',s);toast('正文已保存，单楼显示刷新未完成，可点击刷新重试','warning');}
+        }
+        async function refreshInline(id){
+            let refresh;try{refresh=mmApi('refreshOneMessage');}catch{}
+            if(refresh)return refresh(id);
+            const c=ctx();
+            if(typeof c.updateMessageBlock!=='function')throw Error('酒馆单楼刷新接口未就绪');
+            return c.updateMessageBlock(id,c.chat[id]);
         }
         function applyPatch(patch){if(patch.originals.some(n=>!n.isConnected))throw Error('段落已被其他插件替换');const first=patch.originals[0];patch.nodes.forEach(n=>first.before(n));patch.originals.forEach(n=>n.remove());}
 
         const generating=()=>{const c=ctx();if(typeof c.isGenerating==='function'&&c.isGenerating())return true;if(c.isGenerating===true)return true;const stop=root.getElementById('mes_stop');return !!(stop&&stop.getClientRects().length&&hostWindow.getComputedStyle(stop).display!=='none');};
-        const trace=(stage,status,s,error='',details={})=>mmLog(stage,'chat',status,error,undefined,{messageId:s?.id,selectedLength:s?.text?.length||0,path:s?.loc?.path||'',domModified:!!s?.editor?.isConnected,...details});
+        const trace=(stage,status,s,error='',details={})=>{
+            const meta={messageId:s?.id,selectedLength:s?.text?.length||0,path:s?.loc?.path||'',domModified:!!s?.editor?.isConnected,...details};
+            mmLog(stage,'chat',status,error?'inline-error':'',undefined,meta);
+            debug(stage,status);
+        };
         let lastParagraphTapAt=0;
         function readVisibleRangeBounds(range){
             if(!range)return null;
@@ -8102,15 +8182,48 @@
             return range.collapsed?null:range;
         }
         function capture(){
-            if(!mmFeatures().inlineEdit||isNativeEditing()){setBarHidden(true);selection=null;return;}
-            if(active||writing||pressed)return;
-            const sel=hostWindow.getSelection();
-            if(!sel||sel.isCollapsed||!sel.rangeCount){
-                setBarHidden(true);selection=null;return;
+            if(!mmFeatures().inlineEdit||isNativeEditing()){setBarHidden(true);selection=null;return null;}
+            if(active||writing||pressed)return selection;
+            const snap=readLiveSelectionSnapshot(true);
+            if(!snap){setBarHidden(true);selection=null;return null;}
+            selection=snap;
+            setBarHidden(false);point();trace('inlineCapture','captured',selection,'',{rangeConnected:snap.range.startContainer.isConnected});
+            return selection;
+        }
+        function computeDomOccurrence(leftText,selectedText,rightText){
+            const norm=t=>mmNormalizeCompareText(t);
+            const needle=norm(selectedText);
+            if(!needle)return null;
+            const beforeNorm=norm(leftText),afterNorm=norm(rightText);
+            const full=beforeNorm+needle+afterNorm;
+            const targetPos=beforeNorm.length;
+            let total=0,index=-1,from=0;
+            while(from<=full.length){
+                const at=full.indexOf(needle,from);
+                if(at<0)break;
+                if(at===targetPos)index=total;
+                total++;
+                from=at+1;
             }
+            return index>=0?{index,total}:null;
+        }
+        function buildSelectionSnapshot(r,text){
+            if(!r||!text||!text.isConnected)return null;
+            const frag=r.cloneContents();if(frag.querySelector('iframe,script,style,details,table,button,pre,code')){trace('inlineCapture','rejected',null,'选区含嵌入内容或代码');return null;}
+            const message=text.closest('#chat .mes[mesid]'),id=Number(message?.getAttribute('mesid'));if(!Number.isInteger(id))return null;
+            let raw;try{raw=read(id);}catch{return null;}if(!raw||!['assistant','user'].includes(raw.role))return null;
+            const left=r.cloneRange();left.selectNodeContents(text);left.setEnd(r.startContainer,r.startOffset);
+            const right=r.cloneRange();right.selectNodeContents(text);right.setStart(r.endContainer,r.endOffset);
+            const leftFull=left.toString(),rightFull=right.toString(),selectedText=r.toString();
+            if(!selectedText.trim()||selectedText.replace(/[\s\u200b-\u200d\u2060\ufeff]/g,'').length<1)return null;
+            return {paragraphTap:false,container:text,range:r.cloneRange(),text:selectedText,before:leftFull.slice(-100),after:rightFull.slice(0,100),occurrence:computeDomOccurrence(leftFull,selectedText,rightFull),id,source:raw.message,key:key(),chat:ctx().chat,ref:ctx().chat?.[id],swipe:ctx().chat?.[id]?.swipe_id??0};
+        }
+        function readLiveSelectionSnapshot(requireVisible=true){
+            const sel=hostWindow.getSelection();
+            if(!sel||sel.isCollapsed||!sel.rangeCount)return null;
             const nativeRange=sel.getRangeAt(0);
             const endpoints=[sel.anchorNode,sel.focusNode,nativeRange.startContainer,nativeRange.endContainer].map(inlineRangeElement);
-            if(endpoints.some(el=>el?.closest(inlineEditable))){setBarHidden(true);selection=null;return;}
+            if(endpoints.some(el=>el?.closest(inlineEditable)))return null;
             const bodies=new Set(endpoints.map(el=>el?.closest('#chat .mes[mesid] .mes_text')).filter(Boolean));
             let text,r;
             for(const body of bodies){
@@ -8118,21 +8231,49 @@
                 if(!clipped||clipped.collapsed)continue;
                 text=body;r=clipped;break;
             }
-            if(!r){setBarHidden(true);selection=null;return;}
-            const frag=r.cloneContents();if(frag.querySelector('iframe,script,style,details,table,button,pre,code')){setBarHidden(true);selection=null;trace('inlineCapture','rejected',null,'选区含嵌入内容或代码');return;}
-            const message=text.closest('#chat .mes[mesid]'),id=Number(message?.getAttribute('mesid'));if(!Number.isInteger(id)){setBarHidden(true);selection=null;return;}
-            let raw;try{raw=read(id);}catch{setBarHidden(true);selection=null;return;}if(!raw||!['assistant','user'].includes(raw.role)){setBarHidden(true);selection=null;return;}
-            if(!readVisibleRangeBounds(r)){setBarHidden(true);selection=null;return;}
-            const left=r.cloneRange();left.selectNodeContents(text);left.setEnd(r.startContainer,r.startOffset);
-            const right=r.cloneRange();right.selectNodeContents(text);right.setStart(r.endContainer,r.endOffset);
-            selection={paragraphTap:false,container:text,range:r.cloneRange(),text:r.toString(),before:left.toString().slice(-100),after:right.toString().slice(0,100),id,source:raw.message,key:key(),chat:ctx().chat,ref:ctx().chat?.[id],swipe:ctx().chat?.[id]?.swipe_id??0};
-            if(!selection.text.trim()||selection.text.replace(/[\s\u200b-\u200d\u2060\ufeff]/g,'').length<1){setBarHidden(true);selection=null;return;}
-            setBarHidden(false);point();trace('inlineCapture','captured',selection,'',{rangeConnected:r.startContainer.isConnected});
+            if(!r)return null;
+            if(requireVisible&&!readVisibleRangeBounds(r))return null;
+            return buildSelectionSnapshot(r,text);
         }
-        function queue(e){if(e?.target?.closest?.('#awmInlineSelection,[data-awm-editor]'))return;{const ae=root.activeElement;if(ae&&!active&&bar.hidden&&ae.closest?.('textarea,input,[contenteditable="true"],[contenteditable=""]'))return;}if(mouseSelecting&&e?.type==='selectionchange')return;clearTimeout(timer);timer=hostWindow.setTimeout(()=>{try{capture();}catch(e){setBarHidden(true);selection=null;mmLog('inlineCapture','chat','failed',e);}},80);}
+        function resolveActionSelection(){
+            if(pressed&&pinned)return pinned;
+            const live=readLiveSelectionSnapshot(false);
+            if(live){
+                selection=live;
+                return live;
+            }
+            if(hostWindow.getSelection()?.isCollapsed===false)return null;
+            if(pinned&&pinned.key===key()&&pinned.chat===ctx().chat&&pinned.ref===ctx().chat?.[pinned.id])return pinned;
+            if(cancelledPin&&Date.now()-cancelledPin.at<800&&cancelledPin.snapshot?.key===key()&&cancelledPin.snapshot?.chat===ctx().chat&&cancelledPin.snapshot?.ref===ctx().chat?.[cancelledPin.snapshot.id]){
+                return cancelledPin.snapshot;
+            }
+            if(selection&&selection.key===key()&&selection.chat===ctx().chat&&selection.ref===ctx().chat?.[selection.id])return selection;
+            const tbSaved=hostWindow.__awmGetSavedSelectionRecord?.();
+            if(tbSaved&&!tbSaved.frame&&tbSaved.body?.isConnected&&tbSaved.range){
+                const rebuilt=buildSelectionSnapshot(tbSaved.range.cloneRange(),tbSaved.body);
+                if(rebuilt){selection=rebuilt;trace('inlineCapture','recovered-from-toolbar',rebuilt);return rebuilt;}
+            }
+            return null;
+        }
+        function mapFailureMessage(diag){
+            if(diag?.reason==='ambiguous')return '存在多处相同文字且上下文不足，请多划选几个前后字再试';
+            if(diag?.reason==='unsafe-or-unbalanced-markup')return '选区跨越了未闭合的格式或嵌入标签，请调整划选范围';
+            return '选文与原始正文无法安全对应，未修改消息；原因已记录';
+        }
+        function queue(e){
+            if(e?.target?.closest?.('#awmInlineSelection,#awmSelectionToolbar,[data-awm-editor]'))return;
+            const ae=root.activeElement;
+            if(ae&&!active&&bar.hidden&&ae.type!=='checkbox'&&ae.type!=='radio'&&ae.closest?.('textarea,input,[contenteditable="true"],[contenteditable=""]'))return;
+            if(mouseSelecting&&e?.type==='selectionchange')return;
+            clearTimeout(timer);
+            const run=()=>{try{capture();}catch(err){setBarHidden(true);selection=null;mmLog('inlineCapture','chat','failed',err);}};
+            // 首次选中正文时，在聚合栏下一帧显示之前同步备好按钮。
+            if(bar.hidden&&hostWindow.getSelection()?.isCollapsed===false)return run();
+            timer=hostWindow.setTimeout(run,0);
+        }
         function cleanup(s,reason){
             s?.releasePosition?.();activeObserver?.disconnect();activeObserver=null;clearTimeout(timer);for(const item of s?.originalBlocks||[]){if(item.marker.parentNode)item.marker.replaceWith(item.node);}s?.editor?.remove();s?.recovery?.remove();
-            if(active===s)active=null;selection=null;pinned=null;pressed=false;setBarHidden(true);
+            if(active===s)active=null;selection=null;pinned=null;cancelledPin=null;pressed=false;setBarHidden(true);
             trace('inlineCleanup','completed',s,'',{reason,cleanupComplete:!s?.editor?.isConnected&&!s?.recovery?.isConnected});
         }
         function cancel(){if(writing||!active)return;const s=active;failedDraft=null;cleanup(s,'cancel');trace('inlineEdit','cancelled',s);}
@@ -8197,14 +8338,14 @@
                     let d=drafts.get(draftKey(s.id));if(!d){d={key:s.key,chat:s.chat,ref:s.ref,swipe:s.swipe,id:s.id,base:s.source,next:s.source,patches:[]};drafts.set(draftKey(s.id),d);}
                     ensureCurrent(d);trackRegions(patch);cleanup(s,'staged');applyPatch(patch);markPending(patch);d.next=next;d.patches.push(patch);undo=null;root.getElementById('awmInlineUndo')?.remove();trace('inlineSave','staged',s);
                 }else{
-                    await mmApi('setChatMessages')([{message_id:s.id,message:next}],{refresh:'none'});
+                    await saveInline([{message_id:s.id,message:next}],{refresh:'none'});
                     if(key()!==s.key||ctx().chat!==s.chat||rawRead(s.id)?.message!==next)throw Error('保存回读不一致或聊天已切换');
                     cleanup(s,'saved');applyPatch(patch);if(patch.deferred)refreshPending.add(s.id);
                     undo={...s,source:next,previous:s.source,ref:ctx().chat?.[s.id],patch};await refreshDeferredPatch(s,patch);showUndo(s.id);trace('inlineSave','completed',s,'',{refresh:'none',deferred:patch.deferred});
                 }failedDraft=null;syncTray();
             }catch(e){const pending=drafts.get(draftKey(s.id));if(pending&&!pending.patches.length&&pending.next===pending.base)drafts.delete(draftKey(s.id));syncTray();failedDraft={key:s.key,id:s.id,source:s.source,loc:s.loc,value:s.span.value};cleanup(s,'save-failed');trace('inlineSave','failed',s,e);toast('操作未完成，编辑稿保留在本页：'+e.message,'error');}finally{writing=false;}
         }
-        function showUndo(id){const mes=root.querySelector('.mes[mesid="'+id+'"] .mes_text');if(!mes)return;root.getElementById('awmInlineUndo')?.remove();const b=root.createElement('button');b.id='awmInlineUndo';b.textContent='↺';b.title='撤回刚才保存的修改';b.setAttribute('aria-label',b.title);b.className='menu_button';b.style.cssText='min-width:44px;min-height:44px;font-size:26px;font-weight:800;line-height:1;margin:6px;touch-action:manipulation';b.onclick=async()=>{if(!undo||writing||active)return;try{check(undo);if(!undo.patch.refreshed&&undo.patch.nodes.some(n=>!n.isConnected))throw Error('段落显示已更新，无法局部撤回');writing=true;await mmApi('setChatMessages')([{message_id:undo.id,message:undo.previous}],{refresh:'none'});if(read(undo.id)?.message!==undo.previous)throw Error('撤回后回读不一致');if(undo.patch.refreshed)await mmApi('refreshOneMessage')(undo.id);else restorePatch(undo.patch);refreshPending.delete(undo.id);syncTray();mmLog('inlineUndo','chat','completed','',undefined,{messageId:undo.id});undo=null;b.remove();}catch(e){mmLog('inlineUndo','chat','failed',e);toast('无法撤销：'+e.message,'error');}finally{writing=false;}};mes.after(b);}
+        function showUndo(id){const mes=root.querySelector('.mes[mesid="'+id+'"] .mes_text');if(!mes)return;root.getElementById('awmInlineUndo')?.remove();const b=root.createElement('button');b.id='awmInlineUndo';b.textContent='↺';b.title='撤回刚才保存的修改';b.setAttribute('aria-label',b.title);b.className='menu_button';b.style.cssText='min-width:44px;min-height:44px;font-size:26px;font-weight:800;line-height:1;margin:6px;touch-action:manipulation';b.onclick=async()=>{if(!undo||writing||active)return;try{check(undo);if(!undo.patch.refreshed&&undo.patch.nodes.some(n=>!n.isConnected))throw Error('段落显示已更新，无法局部撤回');writing=true;await saveInline([{message_id:undo.id,message:undo.previous}],{refresh:'none'});if(read(undo.id)?.message!==undo.previous)throw Error('撤回后回读不一致');if(undo.patch.refreshed)await refreshInline(undo.id);else restorePatch(undo.patch);refreshPending.delete(undo.id);syncTray();mmLog('inlineUndo','chat','completed','',undefined,{messageId:undo.id});undo=null;b.remove();}catch(e){mmLog('inlineUndo','chat','failed',e);toast('无法撤销：'+e.message,'error');}finally{writing=false;}};mes.after(b);}
         function resolveProseSelectionBlocks(s){
             if(!s.container?.isConnected||!s.container.contains(s.range.startContainer)||!s.container.contains(s.range.endContainer)||s.range.toString()!==s.text)throw Error('选区已被刷新或其他插件改变，请重新选择');
             const edgeNode=(node,offset,isEnd)=>{if(node.nodeType!==1)return node.parentElement;const kids=node.childNodes;if(!kids.length)return node;const child=kids[isEnd?Math.max(0,offset-1):Math.min(offset,kids.length-1)];return child?(child.nodeType===1?child:child.parentElement):node;};
@@ -8229,43 +8370,71 @@
             return {first,last,blocks,leading:prefix.cloneContents(),trailing:suffix.cloneContents()};
         }
         async function quickDeleteSelection(){
-            if(!mmFeatures().inlineEdit||!selection||active||writing)return;
-            const s=pinned||selection;pinned=null;pressed=false;
+            if(!mmFeatures().inlineEdit||active||writing){
+                trace('inlineQuickDelete','blocked',selection,'',{enabled:Boolean(mmFeatures().inlineEdit),active:Boolean(active),writing});
+                toast(writing?'正在保存，请稍后重试':'请先完成当前编辑','warning',true);
+                return;
+            }
+            const s=resolveActionSelection();
+            pinned=null;cancelledPin=null;pressed=false;
+            if(!s){
+                trace('inlineQuickDelete','no-selection',null,'未检测到有效选区');
+                toast('未检测到有效选区，请重新划选','warning',true);
+                return;
+            }
             trace('inlineQuickDelete','started',s);
             try{
                 check(s);
+                if(!s.container?.isConnected||!s.container.contains(s.range.startContainer)||
+                   !s.container.contains(s.range.endContainer)||s.range.toString()!==s.text)
+                    throw Error('选区已被刷新，请重新划选');
                 const mapDiag={};
-                s.loc=mmMapInlineSelection(s.source,s.text,s.before,s.after,mapDiag);
-                if(!s.loc){trace('inlineMap','failed',s,'无法安全映射原文',mapDiag);throw Error('选文与原始正文无法安全对应，未修改消息；原因已记录');}
+                s.loc=mmMapInlineSelection(s.source,s.text,s.before,s.after,mapDiag,{forDelete:true,occurrence:s.occurrence});
+                if(!s.loc){debug('mapping',mapDiag.reason||'unsafe');trace('inlineMap','failed',s,'无法安全映射原文',mapDiag);throw Error(mapFailureMessage(mapDiag));}
                 trace('inlineMap','matched',s,'',mapDiag);
-                const {blocks,leading,trailing}=resolveProseSelectionBlocks(s);
-                s.leading=leading.cloneNode(true);s.trailing=trailing.cloneNode(true);
-                s.originalBlocks=blocks.map(node=>({node,marker:root.createComment('awm-quick-del')}));
+                let patch=null;
+                try{
+                    const {blocks,leading,trailing}=resolveProseSelectionBlocks(s);
+                    s.leading=leading.cloneNode(true);s.trailing=trailing.cloneNode(true);
+                    s.originalBlocks=blocks.map(node=>({node,marker:root.createComment('awm-quick-del')}));
+                }catch(blockErr){
+                    if(!s.container?.isConnected||s.container.querySelector('[data-awm-editor]'))throw blockErr;
+                    if(batch())throw Error('此美化段落无法安全暂存，请切换到逐次保存后重试');
+                    // For quick-delete, once raw source mapping is uniquely & safely verified,
+                    // custom regex/beautify wrappers without <p> can safely fall back to full single-message refresh.
+                    s.fullRefresh=true;
+                    s.originalBlocks=[];
+                    trace('inlineQuickDelete','fallback-full-refresh',s,blockErr);
+                }
                 let next=s.source.slice(0,s.loc.start)+s.source.slice(s.loc.end);
-                next=next.replace(/\n{3,}/g,'\n\n');
+                // 只修改映射范围，保留其他段落的空行。
                 if(next===s.source){cleanup(s,'noop');return;}
-                const patch=renderPatch(s,next,'');
+                patch=s.originalBlocks.length?renderPatch(s,next,''):{originals:[],nodes:[],deferred:true,fullRefreshOnly:true};
                 writing=true;
                 hostWindow.getSelection()?.removeAllRanges();
                 if(batch()){
                     let d=drafts.get(draftKey(s.id));if(!d){d={key:s.key,chat:s.chat,ref:s.ref,swipe:s.swipe,id:s.id,base:s.source,next:s.source,patches:[]};drafts.set(draftKey(s.id),d);}
-                    ensureCurrent(d);trackRegions(patch);cleanup(s,'staged');applyPatch(patch);markPending(patch);d.next=next;d.patches.push(patch);undo=null;root.getElementById('awmInlineUndo')?.remove();trace('inlineQuickDelete','staged',s);
+                    ensureCurrent(d);if(patch.originals.length){trackRegions(patch);cleanup(s,'staged');applyPatch(patch);markPending(patch);}else{cleanup(s,'staged');}d.next=next;d.patches.push(patch);undo=null;root.getElementById('awmInlineUndo')?.remove();trace('inlineQuickDelete','staged',s);
                 }else{
-                    await mmApi('setChatMessages')([{message_id:s.id,message:next}],{refresh:'none'});
+                    await saveInline([{message_id:s.id,message:next}],{refresh:'none'});
                     if(key()!==s.key||ctx().chat!==s.chat||rawRead(s.id)?.message!==next)throw Error('保存回读不一致或聊天已切换');
-                    cleanup(s,'deleted');applyPatch(patch);if(patch.deferred)refreshPending.add(s.id);
+                    cleanup(s,'deleted');
+                    if(patch.originals.length&&!patch.originals.every(n=>n.isConnected))patch.deferred=true;
+                    else if(patch.originals.length)applyPatch(patch);
+                    debug('refresh',patch.deferred?'single-message':'local-patch');
+                    if(patch.deferred)refreshPending.add(s.id);
                     undo={...s,source:next,previous:s.source,ref:ctx().chat?.[s.id],patch};await refreshDeferredPatch(s,patch);showUndo(s.id);
-                    trace('inlineQuickDelete','completed',s,'',{removedChars:s.source.length-next.length,deferred:patch.deferred});
+                    trace('inlineQuickDelete','completed',s,'',{removedChars:s.source.length-next.length,deferred:patch.deferred,fullRefreshOnly:Boolean(patch.fullRefreshOnly)});
                     toast('已删减 '+(s.source.length-next.length)+' 字（点 ↺ 可撤回）','info');
                 }
                 syncTray();
             }catch(e){
                 cleanup(s,'quick-delete-failed');
                 trace('inlineQuickDelete','failed',s,e);
-                toast(e.message,'warning');
+                toast(e.message,'warning',true);
             }finally{writing=false;}
         }
-        function activate(){if(!mmFeatures().inlineEdit||!selection||active||writing)return;const s=pinned||selection;pinned=null;pressed=false;trace('inlineActivate','started',s);try{check(s);const mapDiag={};s.loc=mmMapInlineSelection(s.source,s.text,s.before,s.after,mapDiag);if(!s.loc){trace('inlineMap','failed',s,'无法安全映射原文',mapDiag);throw Error('选文与原始正文无法安全对应，未修改消息；原因已记录');}trace('inlineMap','matched',s,'',mapDiag);
+        function activate(){if(!mmFeatures().inlineEdit||active||writing)return;const s=resolveActionSelection();pinned=null;cancelledPin=null;pressed=false;if(!s){trace('inlineActivate','no-selection',null,'未检测到有效选区');toast('未检测到有效选区，请重新划选','warning');return;}trace('inlineActivate','started',s);try{check(s);const mapDiag={};s.loc=mmMapInlineSelection(s.source,s.text,s.before,s.after,mapDiag,{occurrence:s.occurrence});if(!s.loc){trace('inlineMap','failed',s,'无法安全映射原文',mapDiag);throw Error(mapFailureMessage(mapDiag));}trace('inlineMap','matched',s,'',mapDiag);
             const {first,blocks,leading,trailing}=resolveProseSelectionBlocks(s);
             if(s.paragraphTap){while(s.loc.start>0&&/[ \t\u3000]/.test(s.source[s.loc.start-1]))s.loc.start--;while(s.loc.end<s.source.length&&/[ \t\u3000]/.test(s.source[s.loc.end]))s.loc.end++;}
             s.rawText=s.source.slice(s.loc.start,s.loc.end);s.initialValue=s.rawText.replace(/\r\n?/g,'\n');s.leading=leading.cloneNode(true);s.trailing=trailing.cloneNode(true);
@@ -8294,44 +8463,129 @@
             watchActive(s);trace('inlineEdit','opened',s,'',{layers:mmInlineStyleSnapshot(s.container)});
             s.span.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='z'&&!e.shiftKey){e.preventDefault();rollback();}if(e.key==='Escape'){e.preventDefault();cancel();}if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();save();}});
         }catch(e){const layers=s.container?.isConnected?mmInlineStyleSnapshot(s.container):[];cleanup(s,'open-failed');trace('inlineEdit','failed',s,e,{layers});toast(e.message,'warning');}}
-        function lock(e){if(!selection||active||writing)return;pinned={...selection,range:selection.range.cloneRange()};pressed=true;clearTimeout(timer);trace('inlinePointer','locked',pinned,'',{event:e.type,pointerType:e.pointerType||'touch'});e.preventDefault();e.stopPropagation();}
-        edit.addEventListener('pointerdown',lock);if(hostWindow.PointerEvent)edit.addEventListener('touchstart',lock,{passive:false});
-        edit.addEventListener('pointerup',e=>{if(!pressed)return;e.preventDefault();e.stopPropagation();lastActivation=Date.now();activate();});
-        edit.addEventListener('pointercancel',()=>{pressed=false;pinned=null;trace('inlinePointer','cancelled',selection);});
-        if(!hostWindow.PointerEvent){edit.addEventListener('touchstart',lock,{passive:false});edit.addEventListener('touchend',e=>{if(!pressed)return;e.preventDefault();e.stopPropagation();lastActivation=Date.now();activate();},{passive:false});}
-        edit.onclick=e=>{e.preventDefault();e.stopPropagation();if(Date.now()-lastActivation<500)return;activate();};
-        quickDel.addEventListener('pointerdown',lock);if(hostWindow.PointerEvent)quickDel.addEventListener('touchstart',lock,{passive:false});
-        quickDel.addEventListener('pointerup',e=>{if(!pressed)return;e.preventDefault();e.stopPropagation();lastActivation=Date.now();void quickDeleteSelection();});
-        quickDel.addEventListener('pointercancel',()=>{pressed=false;pinned=null;trace('inlinePointer','cancelled',selection);});
-        if(!hostWindow.PointerEvent){quickDel.addEventListener('touchstart',lock,{passive:false});quickDel.addEventListener('touchend',e=>{if(!pressed)return;e.preventDefault();e.stopPropagation();lastActivation=Date.now();void quickDeleteSelection();},{passive:false});}
-        quickDel.onclick=e=>{e.preventDefault();e.stopPropagation();if(Date.now()-lastActivation<500)return;void quickDeleteSelection();};
-        let tapStart=null;
-        const tapDown=e=>{tapStart={x:e.clientX,y:e.clientY,time:Date.now()};if(e.pointerType==='mouse'&&e.button===0&&e.target?.closest?.('#chat .mes[mesid]')&&!e.target.closest('#awmInlineSelection,[data-awm-editor]')){mouseSelecting=true;clearTimeout(timer);}};
-        const tapUp=e=>{if(mouseSelecting){mouseSelecting=false;queue(e);}};
-        const tapClick=e=>{
-            if(e.target.closest('#awmInlineSelection,[data-awm-editor]'))return;
-            const sel=hostWindow.getSelection();
-            if(!sel||sel.isCollapsed||!sel.rangeCount){
-                selection=null;setBarHidden(true);
+        function lock(e){
+            if(active||writing)return;
+            if(pressed&&e.type==='touchstart'){preventSelectionBlur(e);return;}
+            if(pressed){pressed=false;pinned=null;}
+            gestureConsumed=false;
+            const snap=resolveActionSelection();
+            if(snap){
+                pinned={...snap,range:snap.range.cloneRange()};
+                cancelledPin=null;
+                pressed=true;
+                clearTimeout(timer);
+                trace('inlinePointer','locked',pinned,'',{event:e.type,pointerType:e.pointerType||'touch'});
+            }else{
+                trace('inlinePointer','lock-empty',null,'',{event:e.type,pointerType:e.pointerType||'touch'});
+            }
+            e.preventDefault();e.stopPropagation();
+        }
+        function preventSelectionBlur(e){e.preventDefault();e.stopPropagation();}
+        function onPointerCancel(){
+            if(pinned)cancelledPin={snapshot:pinned,at:Date.now()};
+            pressed=false;pinned=null;
+            trace('inlinePointer','cancelled',cancelledPin?.snapshot||selection);
+        }
+        // 聚合栏仅负责布局。按钮由本模块永久持有，不进入第三方发现或代理队列。
+        bar.inlineActions={
+            sync(record){
+                if(active||writing||pressed||!record||record.frame||!mmFeatures().inlineEdit||isNativeEditing())return false;
+                const r=record.range;
+                if(!record.body?.contains(r.startContainer)||!record.body.contains(r.endContainer)||r.toString()!==record.text)return false;
+                const prev=selection;
+                if(!prev||prev.paragraphTap||prev.container!==record.body||prev.text!==record.text||
+                    prev.range.startContainer!==r.startContainer||prev.range.startOffset!==r.startOffset||
+                    prev.range.endContainer!==r.endContainer||prev.range.endOffset!==r.endOffset){
+                    selection=buildSelectionSnapshot(r,record.body);
+                }
+                if(!selection){debug('dock','invalid-body');return false;}
+                setBarHidden(false);
+                return true;
+            },
+            handle(e){
+                const button=e.target?.closest?.('button');
+                if(button!==edit&&button!==quickDel)return;
+                const kind=button===quickDel?'delete':'edit';
+                switch(e.type){
+                    case 'pointerdown':case 'touchstart':lock(e);break;
+                    case 'mousedown':preventSelectionBlur(e);break;
+                    case 'pointercancel':onPointerCancel();e.stopPropagation();break;
+                    case 'pointerup':case 'touchend':
+                        if(pressed||(cancelledPin&&e.type==='pointerup'))triggerAction(kind,e);
+                        else e.stopPropagation();
+                        break;
+                    case 'click':triggerAction(kind,e,true);break;
+                }
             }
         };
+        function triggerAction(kind,e,fromClick=false){
+            e.preventDefault();e.stopPropagation();
+            if(fromClick&&gestureConsumed&&Date.now()-lastActivation<500){gestureConsumed=false;return;}
+            gestureConsumed=!fromClick;
+            lastActivation=Date.now();
+            debug('dispatch',kind);
+            if(kind==='delete')void quickDeleteSelection();
+            else activate();
+        }
+        edit.addEventListener('pointerdown',lock);edit.addEventListener('mousedown',preventSelectionBlur);if(hostWindow.PointerEvent)edit.addEventListener('touchstart',lock,{passive:false});
+        edit.addEventListener('pointerup',e=>{if(!pressed&&!cancelledPin)return;triggerAction('edit',e,false);});
+        edit.addEventListener('pointercancel',onPointerCancel);
+        if(!hostWindow.PointerEvent){edit.addEventListener('touchstart',lock,{passive:false});edit.addEventListener('touchend',e=>{if(!pressed&&!cancelledPin)return;triggerAction('edit',e,false);},{passive:false});}
+        edit.onclick=e=>triggerAction('edit',e,true);
+        quickDel.addEventListener('pointerdown',lock);quickDel.addEventListener('mousedown',preventSelectionBlur);if(hostWindow.PointerEvent)quickDel.addEventListener('touchstart',lock,{passive:false});
+        quickDel.addEventListener('pointerup',e=>{if(!pressed&&!cancelledPin)return;triggerAction('delete',e,false);});
+        quickDel.addEventListener('pointercancel',onPointerCancel);
+        if(!hostWindow.PointerEvent){quickDel.addEventListener('touchstart',lock,{passive:false});quickDel.addEventListener('touchend',e=>{if(!pressed&&!cancelledPin)return;triggerAction('delete',e,false);},{passive:false});}
+        quickDel.onclick=e=>triggerAction('delete',e,true);
+        let tapStart=null;
+        const tapDown=e=>{tapStart={x:e.clientX,y:e.clientY,time:Date.now()};if(!e.target?.closest?.('#awmInlineSelection,#awmSelectionToolbar,[data-awm-editor]')){pinned=null;cancelledPin=null;}if(e.pointerType==='mouse'&&e.button===0&&e.target?.closest?.('#chat .mes[mesid]')&&!e.target.closest('#awmInlineSelection,#awmSelectionToolbar,[data-awm-editor]')){mouseSelecting=true;clearTimeout(timer);}};
+        const tapUp=e=>{if(mouseSelecting){mouseSelecting=false;queue(e);}};
+        const tapClick=e=>{
+            if(e.target.closest('#awmInlineSelection,#awmSelectionToolbar,[data-awm-editor]'))return;
+            const sel=hostWindow.getSelection();
+            if(!sel||sel.isCollapsed||!sel.rangeCount){
+                selection=null;pinned=null;cancelledPin=null;setBarHidden(true);
+            }
+        };
+        const onSelectStart=e=>{if(e.target?.closest?.('#chat .mes[mesid]')){pinned=null;cancelledPin=null;}};
+        root.addEventListener('selectstart',onSelectStart,true);
         root.addEventListener('pointerdown',tapDown,true);root.addEventListener('pointerup',tapUp,true);root.addEventListener('pointercancel',tapUp,true);root.addEventListener('click',tapClick);
         function dismissTap(){tapStart=null;lastParagraphTapAt=0;if(!active&&!pressed){const live=hostWindow.getSelection();if(live&&!live.isCollapsed&&live.rangeCount)return;selection=null;setBarHidden(true);}}
         function moveTap(e){const p=e.touches?.[0]||e;if(tapStart&&(e.touches||e.buttons||e.pointerType==='touch')&&Math.hypot(p.clientX-tapStart.x,p.clientY-tapStart.y)>10)dismissTap();}
         root.addEventListener('pointermove',moveTap,{passive:true});root.addEventListener('touchmove',moveTap,{passive:true});root.addEventListener('wheel',dismissTap,{passive:true});
         hostWindow.addEventListener('blur',dismissTap);root.addEventListener('visibilitychange',dismissTap);
-        function scroll(){if(active||pressed)return;if(selection?.paragraphTap){if(selection.container?.isConnected&&readVisibleRangeBounds(selection.range))point();else dismissTap();return;}if(selection&&(!selection.container?.isConnected||!readVisibleRangeBounds(selection.range))){selection=null;setBarHidden(true);}}
+        function scroll(){
+            if(active||pressed)return;
+            if(selection?.paragraphTap){if(selection.container?.isConnected&&readVisibleRangeBounds(selection.range))point();else dismissTap();return;}
+            if(!selection){
+                const live=readLiveSelectionSnapshot(true);
+                if(live){selection=live;setBarHidden(false);point();}
+                return;
+            }
+            if(!selection.container?.isConnected){selection=null;setBarHidden(true);return;}
+            const visible=readVisibleRangeBounds(selection.range);
+            if(!visible){
+                setBarHidden(true);
+            }else{
+                const sel=hostWindow.getSelection();
+                if(sel&&!sel.isCollapsed&&sel.rangeCount){setBarHidden(false);point();}
+                else{selection=null;setBarHidden(true);}
+            }
+        }
 
-        const events=ctx().eventSource,changedEvent=ctx().eventTypes?.CHAT_CHANGED||'chat_id_changed';const onChatChanged=()=>{if(active&&!writing)cleanup(active,'chat-changed');selection=null;pinned=null;lastParagraphTapAt=0;setBarHidden(true);refreshPending.clear();syncTray();};events?.on?.(changedEvent,onChatChanged);
+        const events=ctx().eventSource,resetEvents=['CHAT_CHANGED','MESSAGE_SWIPED','MESSAGE_EDITED','MESSAGE_DELETED'].map(k=>ctx().eventTypes?.[k]).filter(Boolean);
+        if(!resetEvents.length)resetEvents.push('chat_id_changed');
+        const onChatChanged=()=>{if(writing)return;if(active)cleanup(active,'chat-changed');selection=null;pinned=null;cancelledPin=null;lastParagraphTapAt=0;setBarHidden(true);refreshPending.clear();syncTray();trace('inlineLifecycle','reset-by-host-event',null);};
+        for(const ev of resetEvents)events?.on?.(ev,onChatChanged);
         function unload(e){if(active||drafts.size){e.preventDefault();e.returnValue='';}}
         root.addEventListener('selectionchange',queue);root.addEventListener('pointerup',queue);root.addEventListener('touchend',queue,{passive:true});root.addEventListener('scroll',scroll,true);hostWindow.addEventListener('beforeunload',unload);
         hostWindow.__awmInlineFeatureSync=()=>{
             const enabled=String(Boolean(mmFeatures().inlineEdit));
             if(bar.dataset.selectionEnabled!==enabled)bar.dataset.selectionEnabled=enabled;
-            if(!mmFeatures().inlineEdit){setBarHidden(true);selection=null;root.getElementById('awmInlineUndo')?.remove();if(active&&!writing)cleanup(active,'feature-disabled');}
+            if(!mmFeatures().inlineEdit){setBarHidden(true);selection=null;pinned=null;cancelledPin=null;root.getElementById('awmInlineUndo')?.remove();if(active&&!writing)cleanup(active,'feature-disabled');}
             else if(!active)queue();
         };
-        hostWindow.__awmInlineCleanup=()=>{clearPendingColors();mouseSelecting=false;lastParagraphTapAt=0;delete hostWindow.__awmInlineAnchorRect;root.removeEventListener('pointermove',moveTap);root.removeEventListener('touchmove',moveTap);root.removeEventListener('wheel',dismissTap);hostWindow.removeEventListener('blur',dismissTap);root.removeEventListener('visibilitychange',dismissTap);root.removeEventListener('pointerdown',tapDown,true);root.removeEventListener('pointerup',tapUp,true);root.removeEventListener('pointercancel',tapUp,true);root.removeEventListener('click',tapClick);tray.remove();delete hostWindow.__awmInlineHasPending;events?.removeListener?.(changedEvent,onChatChanged);activeObserver?.disconnect();delete hostWindow.__awmInlineFeatureSync;root.getElementById('awmInlineUndo')?.remove();cancel();clearTimeout(timer);bar.remove();root.removeEventListener('selectionchange',queue);root.removeEventListener('pointerup',queue);root.removeEventListener('touchend',queue);root.removeEventListener('scroll',scroll,true);hostWindow.removeEventListener('beforeunload',unload);};
+        hostWindow.__awmInlineCleanup=()=>{clearPendingColors();mouseSelecting=false;lastParagraphTapAt=0;delete hostWindow.__awmInlineAnchorRect;root.removeEventListener('selectstart',onSelectStart,true);root.removeEventListener('pointermove',moveTap);root.removeEventListener('touchmove',moveTap);root.removeEventListener('wheel',dismissTap);hostWindow.removeEventListener('blur',dismissTap);root.removeEventListener('visibilitychange',dismissTap);root.removeEventListener('pointerdown',tapDown,true);root.removeEventListener('pointerup',tapUp,true);root.removeEventListener('pointercancel',tapUp,true);root.removeEventListener('click',tapClick);tray.remove();delete hostWindow.__awmInlineHasPending;for(const ev of resetEvents)events?.removeListener?.(ev,onChatChanged);activeObserver?.disconnect();delete hostWindow.__awmInlineFeatureSync;root.getElementById('awmInlineUndo')?.remove();cancel();clearTimeout(timer);bar.remove();root.removeEventListener('selectionchange',queue);root.removeEventListener('pointerup',queue);root.removeEventListener('touchend',queue);root.removeEventListener('scroll',scroll,true);hostWindow.removeEventListener('beforeunload',unload);};
     }
 
     let mmInitialized=false;
@@ -8352,20 +8606,20 @@
         mmWatchPersonaTags();
         mmInitInlineEditing();
         mmPresetSearchWatch();
-        import('./vendor/selected-tools.js?v=14.7').then(module=>{module.bindExtraToolsSettings?.();}).catch(error=>console.error('[鲜虾鱼板面] 聊天与分组工具加载失败',error));
+        import('./vendor/selected-tools.js?v=15.1').then(module=>{module.bindExtraToolsSettings?.();}).catch(error=>console.error('[鲜虾鱼板面] 聊天与分组工具加载失败',error));
         mmInjectExtensionSettings();
         mmBackupIdleInit();
         mmBackupSchedule(true);
-        console.log('[鲜虾鱼板面] V14.7 loaded');
+        console.log('[鲜虾鱼板面] V15.1 loaded');
         try {
             const manifestUrl = new URL('./manifest.json?t=' + Date.now(), import.meta.url);
             fetch(manifestUrl, { credentials: 'same-origin', cache: 'no-store' })
                 .then(res => res.ok ? res.json() : null)
                 .then(data => {
                     const latest = typeof data?.version === 'string' ? data.version.trim() : '';
-                    if (latest && latest !== '14.7' && !hostWindow.__awmVersionHintShown) {
+                    if (latest && latest !== '15.1' && !hostWindow.__awmVersionHintShown) {
                         hostWindow.__awmVersionHintShown = true;
-                        hostWindow.toastr?.info?.(`检测到鲜虾鱼板面已更新至 V${latest}（当前页面缓存为 V14.7），请强刷页面加载最新脚本`, '鲜虾鱼板面', { timeOut: 6000 });
+                        hostWindow.toastr?.info?.(`检测到鲜虾鱼板面已更新至 V${latest}（当前页面缓存为 V15.1），请强刷页面加载最新脚本`, '鲜虾鱼板面', { timeOut: 6000 });
                     }
                 })
                 .catch(() => {});
